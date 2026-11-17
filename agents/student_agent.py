@@ -16,15 +16,31 @@ class StudentAgent(Agent):
         self.name = "StudentAgent"
 
     def step(self, board, reserves, player, opponent):
-        """Return the Move you want to play.
-
-        Takes: board, reserves - your own copies of the current position.
-               player, opponent - your player number (1 or 2) and the other one.
-        Agent.step in agents/agent.py explains each argument and the time limit.
-        """
+        """Return the Move you want to play."""
         start = time.perf_counter()
-        # ALLOW_MOVES and WIN_LENGTH (from constants) are the rule flags of this game.
-        # helpers.get_valid_moves / check_winner already respect them; your own
-        # move generator and evaluation function must too.
-        # TODO: replace with your search. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
-        return random_move(board, reserves, player)
+
+        moves = get_valid_moves(board, reserves, player)
+        safe = []
+
+        for mv in moves:
+            b, r = after(board, reserves, player, mv)
+            w = check_winner(b, player)
+
+            if w == player:
+                return mv               # wins now
+
+            if w == opponent:
+                continue                # uncovers their line
+
+            opponent_wins = any(
+                check_winner(
+                    after(b, r, opponent, om)[0], opponent
+                ) == opponent
+                for om in get_valid_moves(b, r, opponent)
+            )
+
+            if not opponent_wins:
+                safe.append(mv)         # no reply wins at once
+
+        pool = safe or moves
+        return pool[int(self.rng.integers(len(pool)))]
