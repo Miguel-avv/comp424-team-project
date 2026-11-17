@@ -1,44 +1,32 @@
 """Student agent: edit ONLY this file."""
-from __future__ import annotations
-
+from agents.agent import Agent
+from store import register_agent
+from helpers import (Move, get_valid_moves, execute_move, check_winner,
+                     check_endgame, random_move, copy_state, top_view)
+from constants import *
+import numpy as np
 import time
 
-import numpy as np
-
-from agents.agent import Agent
-from constants import *
-from helpers import (Move, check_winner, copy_state, execute_move, get_valid_moves)
-from store import register_agent
-
-
-def after(board, reserves, player, move):
-    """Return the position after `player` plays `move` without mutating the originals."""
-    b, r = copy_state(board, reserves)
-    execute_move(b, r, player, move)
-    return b, r
-
-
-@register_agent("student_agent")  # do not change this string
+@register_agent("student_agent")          # do not change this string
 class StudentAgent(Agent):
     def __init__(self):
         """Set up your agent. This runs once per game, before the first move, and must finish
         within INIT_TIME_LIMIT seconds."""
         super().__init__()
         self.name = "StudentAgent"
-        self.rng = np.random.default_rng()
 
     def step(self, board, reserves, player, opponent):
         """Return the Move you want to play.
+
         Takes: board, reserves - your own copies of the current position.
                player, opponent - your player number (1 or 2) and the other one.
         Agent.step in agents/agent.py explains each argument and the time limit.
         """
-        #start = time.perf_counter()
+        start = time.perf_counter()
         # ALLOW_MOVES and WIN_LENGTH (from constants) are the rule flags of this game.
         # helpers.get_valid_moves / check_winner already respect them; your own
         # move generator and evaluation function must too.
         # TODO: replace with your search. Keep (time.perf_counter() - start) < STEP_TIME_LIMIT - margin.
-        # start = time.perf_counter()
         moves = get_valid_moves(board, reserves, player)
         safe = []
 
