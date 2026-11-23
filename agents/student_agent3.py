@@ -1,0 +1,254 @@
+"""Negamax + alpha-beta with iterative deepening, a Zobrist-keyed transposition
+table, killer/history move ordering and a bitboard line evaluation.
+
+The search runs on its own pure-Python copy of the position (16 cells x 3 size
+slots, plus one 16-bit mask of top pieces per player), which is much faster
+than calling the numpy helpers at every node.
+"""
+from agents.agent import Agent
+from store import register_agent
+from helpers import Move, LINES
+import constants
+import random
+import time
+
+WIN, INF = 100000, 10**9
+LINE_W = (0, 3, 20, 150, 0)   # value of a line holding 0..4 of a player's top pieces
+PIECE_W = (2, 5, 10)          # S, M, L on top of a cell
+RESERVE_W = (1, 2, 4)         # unused flexibility
+EXACT, LOWER, UPPER = 0, 1, 2
+
+Z = ZR = ZS = None   # Zobrist keys, filled once in __init__
+
+
+@register_agent("student_agent3")
+class StudentAgent(Agent):
+    def __init__(self):
+        super().__init__()
+        self.name = "StudentAgent"
+        global Z, ZR, ZS
+        rng = random.Random(424)
+        Z = [[[rng.getrandbits(64) for _ in range(3)] for _ in range(3)] for _ in range(16)]  # cell, size, owner
+        ZR = [[[rng.getrandbits(64) for _ in range(4)] for _ in range(3)] for _ in range(3)]  # player, size, count
+        ZS = rng.getrandbits(64)                                                             # player 2 to move
+        self.turns = 0
+        self.tt = {}
+        self.hist = {}
+        self.killers = [[None, None] for _ in range(constants.MAX_PLIES + 1)]
+        self.last_depth = self.nodes = 0   # debug statistics for local tests
+
+    # ------------------------------------------------------------- state
+    def load(self, board, reserves):
+        """Copy the numpy position into lists, masks and a Zobrist hash."""
+        self.S, self.bb, self.h = [0] * 48, [0, 0, 0], 0
+        self.R = [list(map(int, row)) for row in reserves]
+        self.cells = []
+        for i in range(16):
+            r, c = divmod(i, 4)
+            if board[r, c, 0] == constants.OBSTACLE:
+                continue
+            self.cells.append(i)
+            for s in range(3):
+                p = int(board[r, c, s])
+                if p:
+                    self.S[3 * i + s] = p
+                    self.h ^= Z[i][s][p]
+            self.refresh(i)
+        for p in (1, 2):
+            for s in range(3):
+                self.h ^= ZR[p][s][self.R[p][s]]
+        live = [ln for ln in LINES[constants.WIN_LENGTH]
+                if all(r * 4 + c in self.cells for r, c in ln)]
+        self.lines = [(sum(1 << (r * 4 + c) for r, c in ln), [r * 4 + c for r, c in ln]) for ln in live]
+        self.cell_w = [sum(i in idx for _, idx in self.lines) for i in range(16)]
+
+    def top(self, i):
+        S, b = self.S, 3 * i
+        for s in (2, 1, 0):
+            if S[b + s]:
+                return S[b + s], s
+        return 0, -1
+
+    def refresh(self, i):
+        bit = 1 << i
+        self.bb[1] &= ~bit
+        self.bb[2] &= ~bit
+        o = self.top(i)[0]
+        if o:
+            self.bb[o] |= bit
+
+    def do(self, p, m):
+        src, dst, s = m
+        if src < 0:
+            c = self.R[p][s]
+            self.h ^= ZR[p][s][c] ^ ZR[p][s][c - 1]
+            self.R[p][s] = c - 1
+        else:
+            self.S[3 * src + s] = 0
+            self.h ^= Z[src][s][p]
+            self.refresh(src)
+        self.S[3 * dst + s] = p
+        self.h ^= Z[dst][s][p]
+        self.refresh(dst)
+
+    def undo(self, p, m):
+        src, dst, s = m
+        self.S[3 * dst + s] = 0
+        self.h ^= Z[dst][s][p]
+        self.refresh(dst)
+        if src < 0:
+            c = self.R[p][s]
+            self.h ^= ZR[p][s][c] ^ ZR[p][s][c + 1]
+            self.R[p][s] = c + 1
+        else:
+            self.S[3 * src + s] = p
+            self.h ^= Z[src][s][p]
+            self.refresh(src)
+
+    def has_line(self, p):
+        b = self.bb[p]
+        return any(b & m == m for m, _ in self.lines)
+
+    def winner(self, last):
+        """Opponent of the last mover is checked first (the uncovering rule)."""
+        return 3 - last if self.has_line(3 - last) else last if self.has_line(last) else 0
+
+    def gen(self, p):
+        T = [self.top(i) for i in range(16)]
+        cells, moves = self.cells, []
+        for s in range(3):
+            if self.R[p][s]:
+                moves += [(-1, i, s) for i in cells if T[i][1] < s]
+        if constants.ALLOW_MOVES:
+            for i in cells:
+                o, s = T[i]
+                if o == p:
+                    moves += [(i, j, s) for j in cells if j != i and T[j][1] < s]
+        return moves, T
+
+    # ------------------------------------------------------------- evaluation
+    def evaluate(self, p, ply):
+        """Score for p, the side to move. A threat p can fill from reserve is a
+        forced win next ply: a placement only covers, so it cannot reveal a line."""
+        T, R, bb, cells = [self.top(i) for i in range(16)], self.R, self.bb, self.cells
+        sc, thr, avail = [0, 0, 0], [0, set(), set()], [-1, -1, -1]
+        for q in (1, 2):
+            for s in range(3):
+                if R[q][s]:
+                    avail[q] = s
+                    sc[q] += RESERVE_W[s] * R[q][s]
+        for i in cells:
+            o, s = T[i]
+            if o:
+                sc[o] += PIECE_W[s] + 2 * self.cell_w[i]
+                if constants.ALLOW_MOVES and s > avail[o]:
+                    avail[o] = s
+        for mask, idx in self.lines:
+            for q in (1, 2):
+                o = 3 - q
+                c = (bb[q] & mask).bit_count()
+                if not c:
+                    continue
+                blockers = [T[i][1] for i in idx if T[i][0] == o]
+                if not blockers:
+                    sc[q] += LINE_W[c]
+                elif max(blockers) < avail[q]:
+                    sc[q] += LINE_W[c] >> (2 * len(blockers))
+                if c == 3:
+                    i = next(i for i in idx if T[i][0] != q)
+                    ts = T[i][1]
+                    if any(R[q][s] for s in range(ts + 1, 3)):
+                        if q == p:
+                            return WIN - ply - 1
+                        thr[q].add(i)
+                    elif constants.ALLOW_MOVES and any(
+                            T[j][0] == q and T[j][1] > ts and not mask >> j & 1 for j in cells):
+                        thr[q].add(i)
+                    # o's top piece on the gap is pinned if q's piece lies under it.
+                    if T[i][0] == o and q in self.S[3 * i: 3 * i + ts]:
+                        sc[o] -= 80
+        for q in (1, 2):
+            sc[q] += 100 * len(thr[q])
+        if len(thr[3 - p]) >= 2:   # p cannot block two different squares at once
+            sc[3 - p] += 400
+        return sc[p] - sc[3 - p]
+
+    # ------------------------------------------------------------- search
+    def search(self, p, depth, ply, alpha, beta):
+        self.nodes += 1
+        if not self.nodes & 511 and time.perf_counter() > self.deadline:
+            raise TimeoutError
+        w = self.winner(3 - p)
+        if w:
+            return WIN - ply if w == p else ply - WIN
+        if ply >= constants.MAX_PLIES:
+            return 0
+        if depth <= 0:
+            return self.evaluate(p, ply)
+        key = self.h ^ (ZS if p == 2 else 0)
+        e = self.tt.get(key)
+        tt_move = e[3] if e else None
+        if e and e[0] >= depth and ply + depth < constants.MAX_PLIES:
+            v, f = e[1], e[2]
+            if f == EXACT or (f == LOWER and v >= beta) or (f == UPPER and v <= alpha):
+                return v
+        moves, T = self.gen(p)
+        if not moves:
+            return ply - WIN
+        K, H, o = self.killers[ply], self.hist, 3 - p
+        moves.sort(reverse=True, key=lambda m: (m == tt_move) * 10**9 + (m in K) * 10**8
+                   + H.get(m, 0) + (T[m[1]][0] == o) * 50 + 5 * m[2])
+        a0, best, bm = alpha, -INF, None
+        for m in moves:
+            self.do(p, m)
+            try:
+                v = -self.search(o, depth - 1, ply + 1, -beta, -alpha)
+            finally:
+                self.undo(p, m)
+            if v > best:
+                best, bm = v, m
+                alpha = max(alpha, v)
+                if alpha >= beta:
+                    if m != K[0]:
+                        K[1], K[0] = K[0], m
+                    H[m] = H.get(m, 0) + depth * depth
+                    break
+        flag = UPPER if best <= a0 else LOWER if best >= beta else EXACT
+        self.tt[key] = (depth, best, flag, bm)
+        return best
+
+    def root(self, p, depth, ply, moves, prev):
+        moves.sort(reverse=True, key=lambda m: (m == prev, self.hist.get(m, 0)))
+        alpha, self.partial = -INF, None
+        for m in moves:
+            self.do(p, m)
+            try:
+                v = -self.search(3 - p, depth - 1, ply + 1, -INF, -alpha)
+            finally:
+                self.undo(p, m)
+            if v > alpha:
+                alpha, self.partial = v, m   # best fully searched move so far
+        return alpha, self.partial
+
+    def step(self, board, reserves, player, opponent):
+        self.deadline = time.perf_counter() + constants.STEP_TIME_LIMIT - 0.5
+        ply = 2 * self.turns + player - 1   # alternating turns, no passes
+        self.turns += 1
+        self.nodes = self.last_depth = 0
+        if len(self.tt) > 300000:
+            self.tt.clear()
+        self.hist = {m: v >> 1 for m, v in self.hist.items()}
+        self.load(board, reserves)
+        moves = self.gen(player)[0]
+        best = moves[0]
+        for depth in range(1, constants.MAX_PLIES - ply + 1):
+            try:
+                score, best = self.root(player, depth, ply, moves, best)
+            except TimeoutError:
+                best = self.partial or best
+                break
+            self.last_depth = depth
+            if abs(score) > WIN - constants.MAX_PLIES:   
+                break
+        src, dst, s = best
+        return Move(None if src < 0 else divmod(src, 4), divmod(dst, 4), s)
