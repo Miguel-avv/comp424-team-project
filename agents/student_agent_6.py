@@ -21,7 +21,7 @@ LINE_WEIGHTS = [0, 5, 20, 100]
 # that covers one of the opponent's pieces. And so we reward us having many playable pieces
 # and we penalize the opponent having many playable pieces.
 # We ignore large pieces since they are always playable as nothing can cover them.
-PLAYABLE_SCORES = [1, 3]
+PLAYABLE_SCORES = [2, 5]
 
 TIME_MARGIN = 0.1
 
