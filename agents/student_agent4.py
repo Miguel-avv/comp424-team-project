@@ -13,14 +13,12 @@ import random
 import time
 
 WIN, INF = 100000, 10**9
-LINE_W = (0, 3, 20, 150, 0)   # value of a line holding 0..4 of a player's top pieces
-PIECE_W = (2, 5, 10)          # S, M, L on top of a cell
-RESERVE_W = (1, 2, 4)         # unused flexibility
-PIN_W = (0, 0, 0, 15, 80)     # lifting this piece would give the opponent 3 / 4 in a line
+LINE_BY_MISSING = {1: 150, 2: 20, 3: 3}   
+PIECE_W = (2, 5, 10)                     
+RESERVE_W = (1, 2, 4)                    
+PIN_BY_MISSING = {1: 80, 2: 15}          
 EXACT, LOWER, UPPER = 0, 1, 2
-
-Z = ZR = ZS = None   # Zobrist keys, filled once in __init__
-
+Z = ZR = ZS = None   
 
 @register_agent("student_agent4")
 class StudentAgent(Agent):
@@ -61,7 +59,12 @@ class StudentAgent(Agent):
         live = [ln for ln in LINES[constants.WIN_LENGTH]
                 if all(r * 4 + c in self.cells for r, c in ln)]
         self.lines = [(sum(1 << (r * 4 + c) for r, c in ln), [r * 4 + c for r, c in ln]) for ln in live]
+        
         self.cell_w = [sum(i in idx for _, idx in self.lines) for i in range(16)]
+        self.L = L = constants.WIN_LENGTH
+        self.line_w = [LINE_BY_MISSING.get(L - c, 0) for c in range(L + 1)]
+        self.pin_w = [PIN_BY_MISSING.get(L - c, 0) for c in range(L + 1)]
+
 
     def top(self, i):
         S, b = self.S, 3 * i
@@ -119,7 +122,7 @@ class StudentAgent(Agent):
         g = set()
         for m, _ in self.lines:
             for b in self.bb[1:]:
-                if (b & m).bit_count() == 3:
+                if (b & m).bit_count() == self.L - 1:
                     g.add((m & ~b).bit_length() - 1)
         return g
 
@@ -161,13 +164,17 @@ class StudentAgent(Agent):
                     continue
                 # Reveal risk: o's top pieces in this line that sit on q's pieces.
                 pins = sum(T[i][0] == o and q in self.S[3 * i: 3 * i + T[i][1]] for i in idx)
-                sc[o] -= PIN_W[c] * pins
+               
+            
+                sc[o] -= self.pin_w[c] * pins
                 blockers = [T[i][1] for i in idx if T[i][0] == o]
                 if not blockers:
-                    sc[q] += LINE_W[c]
+                    sc[q] += self.line_w[c]
                 elif max(blockers) < avail[q]:
-                    sc[q] += LINE_W[c] >> (2 * len(blockers))
-                if c == 3:
+                    sc[q] += self.line_w[c] >> (2 * len(blockers))
+                if c == self.L - 1:
+
+
                     i = next(i for i in idx if T[i][0] != q)
                     ts = T[i][1]
                     if any(R[q][s] for s in range(ts + 1, 3)):
@@ -203,9 +210,16 @@ class StudentAgent(Agent):
             v, f = e[1], e[2]
             if f == EXACT or (f == LOWER and v >= beta) or (f == UPPER and v <= alpha):
                 return v
+            
         moves, T = self.gen(p)
         if not moves:
-            return ply - WIN
+            if constants.ALLOW_MOVES:
+                return ply - WIN                 # no legal move: loss
+            if not self.gen(3 - p)[0]:
+                return 0                         # neither can place: draw
+            return -self.search(3 - p, depth - 1, ply + 1, -beta, -alpha)   # pass
+
+        
         K, H, o, gaps = self.killers[ply], self.hist, 3 - p, self.gaps()
         moves.sort(reverse=True, key=lambda m: (m == tt_move) * 10**9 + (m[1] in gaps) * 10**8
                    + (m in K) * 10**7 + H.get(m, 0) + (T[m[1]][0] == o) * 50 + 5 * m[2])
@@ -252,6 +266,8 @@ class StudentAgent(Agent):
         self.hist = {m: v >> 1 for m, v in self.hist.items()}
         self.load(board, reserves)
         moves = self.gen(player)[0]
+        if not moves:
+            return None
         best = moves[0]
         for depth in range(1, constants.MAX_PLIES - ply + 1):
             try:
