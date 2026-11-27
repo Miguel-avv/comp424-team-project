@@ -7,13 +7,11 @@ from constants import *
 import numpy as np
 import time
 
-MAX_DEPTH = 2
-
 # Terminal outcomes should outweigh all heuristic evaluations.
 WIN_SCORE = 10000
 
 # Scores for lines containing 1, 2, or 3 of our pieces.
-LINE_WEIGHTS = [0, 3, 15, 100, 0]
+LINE_WEIGHTS = [0, 3, 15, 100]
 
 TIME_MARGIN = 0.1
 
@@ -36,7 +34,16 @@ def order_moves(board, reserves, player, our_player, moves, deadline):
     for move in moves:
         check_time(deadline)
         new_board, new_reserves = simulate_move(board, reserves, player, move)
-        score = evaluate(new_board, our_player)
+
+        winner = check_winner(new_board, player)
+
+        if winner == our_player:
+            score = WIN_SCORE
+        elif winner == 3 - our_player:
+            score = -WIN_SCORE
+        else:
+            score = evaluate(new_board, our_player)
+        
         scored_moves.append((score, move))
 
     # MAX (us): highest scores first.
@@ -183,57 +190,52 @@ class StudentAgent(Agent):
         if self.ply is None:
             self.ply = 0 if player == 1 else 1
 
+        deadline = start + STEP_TIME_LIMIT - TIME_MARGIN
+
+        # Generate all possible moves
         moves = get_valid_moves(board, reserves, player)
+
+        # No possible moves
+        if not moves:
+            return None
 
         # Always have a legal fallback move.
         best_move = moves[0]
 
-        deadline = start + STEP_TIME_LIMIT - TIME_MARGIN
+        try:
+            # order_moves can timeout
+            moves = order_moves(board, reserves, player, player, moves, deadline)
 
-        depth = 1
+            depth = 1
 
-        # Keep increasing the search depth until we run out of time.
-        while depth <= 100 - self.ply:
+            # Keep increasing the search depth until we run out of time or until we reach the ply limit.
+            while depth <= 100 - self.ply:
+                iteration_best_move = None
+                iteration_best_value = -float("inf")
 
-            iteration_best_move = None
-            iteration_best_value = -float("inf")
-
-            alpha = -float("inf")
-            beta = float("inf")
-
-            try:
+                alpha = -float("inf")
+                beta = float("inf")
+                
                 for move in moves:
                     check_time(deadline)
 
-                    new_board, new_reserves = simulate_move(
-                        board, reserves, player, move
-                    )
+                    new_board, new_reserves = simulate_move(board, reserves, player, move)
 
-                    value = minimax(
-                        new_board,
-                        new_reserves,
-                        opponent,
-                        player,
-                        depth - 1,
-                        alpha,
-                        beta,
-                        self.ply + 1,
-                        deadline
-                    )
+                    value = minimax(new_board, new_reserves, opponent, player, depth - 1, alpha, beta, self.ply + 1, deadline)
 
                     if value > iteration_best_value:
                         iteration_best_value = value
                         iteration_best_move = move
 
-                    # Carry alpha across root moves.
+                    # Carry alpha across possible moves
                     alpha = max(alpha, iteration_best_value)
 
-                # Only accept the result if the ENTIRE iteration finished.
+                # Only accept the result if the entire iteration finished.
                 best_move = iteration_best_move
                 depth += 1
 
-            except SearchTimeout:
-                break
+        except SearchTimeout:
+            pass
 
         self.ply += 2
 
