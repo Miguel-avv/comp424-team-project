@@ -158,16 +158,16 @@ def evaluate(board, reserves, our_player):
 
     # Reward creating threats and preventing opponent threats
     if our_threats == 1:
-        score += 125
+        score += 100
     if opponent_threats == 1:
-        score -= 125
+        score -= 100
 
     # Reward creating multiple simultaneous threats and preventing multiple simultaneous opponent threats
     if our_threats >= 2:
-        score += 300
+        score += 250
 
     if opponent_threats >= 2:
-        score -= 300
+        score -= 250
 
     return score
 
@@ -175,7 +175,7 @@ def evaluate(board, reserves, our_player):
 def minimax(board, reserves, player, our_player, depth, alpha, beta, ply, deadline):
     check_time(deadline)
 
-    opponent = 3 - player
+    opponent = 3 - our_player
 
     # Check terminal conditions before evaluating the position.
     is_over, winner, reason = check_endgame(board, reserves, player, ply)

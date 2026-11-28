@@ -139,7 +139,7 @@ def evaluate(board, our_player):
 def minimax(board, reserves, player, our_player, depth, alpha, beta, ply, deadline):
     check_time(deadline)
 
-    opponent = 3 - player
+    opponent = 3 - our_player
 
     # Check terminal conditions before evaluating the position.
     is_over, winner, reason = check_endgame(board, reserves, player, ply)
