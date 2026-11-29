@@ -1,22 +1,31 @@
 """Student agent: edit ONLY this file."""
 from agents.agent import Agent
 from store import register_agent
-from helpers import Move, get_valid_moves, check_winner, top_view, LINES, state_key
+from helpers import (Move, get_valid_moves, check_winner,
+                     check_endgame, random_move, top_view, LINES, state_key)
 from constants import *
-import constants
+import numpy as np
 import time
 
 # Terminal outcomes should outweigh all heuristic evaluations.
-WIN_SCORE = 100000
+WIN_SCORE = 10000
 
-# Scores for each possible piece size
+# Scores for visible pieces on the board and pieces in reserve based on size
 BOARD_SIZE_SCORES = [2, 5, 10]
 RESERVE_SIZE_SCORES = [1, 2, 4]
 
-# Line scores indexed by 4 minus the number of missing squares
-LINE_WEIGHTS = [0, 3, 20, 150]
+# Scores for having 0, 1, 2, or 3 of our pieces in a line
+LINE_WEIGHTS = [0, 3, 20, 150, 0]
+
+# Penalties for having a piece that is pinned in place, where moving the piece would reveal either
+# an opponent winning line, or an opponent line of 3, respectively
 PIN_WEIGHTS = {1: 80, 2: 15}
+
+# Bonus for each distinct square where a player could complete a winning line
 THREAT_SCORE = 100
+
+# Additional bonus for having two or more distinct winning threats
+# since multiple simultaneous threats are harder to defend against
 DOUBLE_THREAT_SCORE = 400
 
 TIME_MARGIN = 0.1
@@ -68,11 +77,8 @@ class StudentAgent(Agent):
         self.our_player = None
         self.deadline = None
         self.transposition_table = {}
-        self.pruning_moves = {}
-        self.lines = []
-        self.cells = []
+        self.lines = None
         self.cell_weight = {}
-        self.last_depth = 0
 
     def check_time(self):
         if time.perf_counter() >= self.deadline:
@@ -89,48 +95,31 @@ class StudentAgent(Agent):
         if len(self.transposition_table) > TABLE_LIMIT:
             self.transposition_table.clear()
 
-        # Reset moves that caused pruning during the previous turn (killer heuristic).
-        self.pruning_moves.clear()
-        self.last_depth = 0
+        # Determine possible winning lines by finding all lines that don't contain the obstacle.
+        # The obstacle doesn't move throughout the game, so we only do this once at the start.
+        if self.lines is None:
+            self.lines = [line for line in LINES[WIN_LENGTH] if all(board[r, c, 0] != OBSTACLE for r, c in line)]
 
-        # The obstacle never moves, so these lines and square weights stay fixed during the search.
-        self.cells = [(r, c) for r in range(BOARD_SIZE) for c in range(BOARD_SIZE)
-                      if board[r, c, 0] != OBSTACLE]
-        self.lines = [line for line in LINES[constants.WIN_LENGTH]
-                      if all(board[r, c, 0] != OBSTACLE for r, c in line)]
-        self.cell_weight = {}
-        for line in self.lines:
-            for cell in line:
-                self.cell_weight[cell] = self.cell_weight.get(cell, 0) + 2
+            # Squares belonging to more winning lines are more valuable.
+            for line in self.lines:
+                for cell in line:
+                    self.cell_weight[cell] = self.cell_weight.get(cell, 0) + 2
 
         # Generate all possible moves
         moves = get_valid_moves(board, reserves, player)
 
         # No possible moves
         if not moves:
-            self.ply += 2
             return None
 
         # Always have a legal fallback move.
         best_move = moves[0]
 
         try:
-            # Take an immediate win before spending time on a deeper search.
-            for move in moves:
-                self.check_time()
-                do_move(board, reserves, player, move)
-                try:
-                    winner = check_winner(board, player)
-                finally:
-                    undo_move(board, reserves, player, move)
-                if winner == player:
-                    self.ply += 2
-                    return move
-
             depth = 1
 
             # Keep increasing the search depth until we run out of time or until we reach the ply limit.
-            while depth <= constants.MAX_PLIES - self.ply:
+            while depth <= 100 - self.ply:
                 alpha = -float("inf")
                 beta = float("inf")
 
@@ -140,16 +129,13 @@ class StudentAgent(Agent):
                 if iteration_best_move is not None:
                     best_move = iteration_best_move
 
-                self.last_depth = depth
-
-                # Stop if a forced win or loss has been found.
-                if abs(iteration_best_value) >= WIN_SCORE - constants.MAX_PLIES:
+                # If we found an immediate winning move, we can stop searching
+                if iteration_best_value == WIN_SCORE:
                     break
 
                 depth += 1
 
         except SearchTimeout:
-            # Keep the best move from the last fully completed iteration.
             pass
 
         # We only play every other turn
@@ -157,184 +143,125 @@ class StudentAgent(Agent):
 
         return best_move
 
-    def order_moves(self, board, reserves, player, moves, cached_move=None, ply=0, view=None):
+    def order_moves(self, board, reserves, player, moves, cached_move=None):
         self.check_time()
         opponent = 3 - player
-        if view is None:
-            owners, sizes = top_view(board)
-            owners, sizes = owners.tolist(), sizes.tolist()
-        else:
-            owners, sizes = view
+        owners, _ = top_view(board)
+        owners = owners.tolist()
 
-        # Find squares that could complete a line for either player.
+        # Find potential winning and blocking destinations for the current player.
         winning_squares = set()
         blocking_squares = set()
+
         for line in self.lines:
             our_gaps = [cell for cell in line if owners[cell[0]][cell[1]] != player]
             opponent_gaps = [cell for cell in line if owners[cell[0]][cell[1]] != opponent]
+
             if len(our_gaps) == 1:
                 winning_squares.add(our_gaps[0])
             if len(opponent_gaps) == 1:
                 blocking_squares.add(opponent_gaps[0])
 
-        pruning_move = self.pruning_moves.get(ply)
-
         # Order moves without simulating them. Each criterion takes priority over the next.
-        # These are only promising destinations, not guaranteed winning or blocking moves.
+        # Winning and blocking destinations are only hints, not guaranteed outcomes.
         return sorted(moves, key=lambda move: (
             move == cached_move,
             move.dest in winning_squares,
             move.dest in blocking_squares,
-            move == pruning_move,
             owners[move.dest[0]][move.dest[1]] == opponent,
             self.cell_weight.get(move.dest, 0),
             move.size
         ), reverse=True)
 
-    def revealed_owner(self, board, r, c, size):
-        # Only the largest piece underneath becomes visible when we lift a piece.
-        for smaller_size in range(size - 1, -1, -1):
-            owner = int(board[r, c, smaller_size])
-            if owner != EMPTY:
-                return owner
-        return EMPTY
+    def evaluate(self, board, reserves, player):
+        owners, sizes = top_view(board)
+        owners, sizes = owners.tolist(), sizes.tolist()
 
-    def has_legal_move(self, reserves, player, owners, sizes, minimum_size):
-        # A reserve piece can be placed if it is larger than the smallest top piece.
-        # Empty squares have size -1. The obstacle is excluded from minimum_size.
-        for size in range(NUM_SIZES - 1, minimum_size, -1):
-            if reserves[player, size] > 0:
-                return True
-
-        # A visible piece larger than the smallest top piece can move to that square.
-        # Its source must be different from that square because its size is larger.
-        if constants.ALLOW_MOVES:
-            return any(owners[r][c] == player and sizes[r][c] > minimum_size
-                       for r, c in self.cells)
-        return False
-
-    def evaluate(self, board, reserves, player, ply, view=None):
-        # All scores are from our player's perspective, even when it is MIN's turn.
-        our_player = self.our_player
-        opponent = 3 - our_player
-        if view is None:
-            owners, sizes = top_view(board)
-            owners, sizes = owners.tolist(), sizes.tolist()
-        else:
-            owners, sizes = view
-
+        # Keep a separate score for each player, then return the difference.
         scores = [0, 0, 0]
         largest_reserve = [-1, -1, -1]
-        largest_piece = [-1, -1, -1]
-        pieces = [[], [], []]
+        largest_available = [-1, -1, -1]
+        visible_pieces = [[], [], []]
         threats = [set(), set(), set()]
 
-        # Score pieces still in reserve, since they provide flexible options.
+        # Score pieces in reserve and find the largest reserve piece for each player.
         for side in (1, 2):
             for size in range(NUM_SIZES):
                 count = int(reserves[side, size])
-                if count:
+                scores[side] += count * RESERVE_SIZE_SCORES[size]
+                if count > 0:
                     largest_reserve[side] = size
-                    scores[side] += count * RESERVE_SIZE_SCORES[size]
-            largest_piece[side] = largest_reserve[side]
+            largest_available[side] = largest_reserve[side]
 
-        # Score each visible piece once, rather than once for every line containing it.
-        # Large pieces receive extra positional value because they cannot be covered.
-        for r, c in self.cells:
-            side = owners[r][c]
-            if side not in (1, 2):
-                continue
-            size = sizes[r][c]
-            revealed = self.revealed_owner(board, r, c, size)
-            pieces[side].append(((r, c), size, revealed))
-            weight = self.cell_weight.get((r, c), 0)
-            scores[side] += BOARD_SIZE_SCORES[size] + weight * (2 if size == LARGE else 1)
-            if constants.ALLOW_MOVES:
-                largest_piece[side] = max(largest_piece[side], size)
+        # Score each visible piece once, including the importance of its square.
+        for r in range(BOARD_SIZE):
+            for c in range(BOARD_SIZE):
+                side = owners[r][c]
+                if side not in (1, 2):
+                    continue
 
-        # Score lines for both players and identify feasible winning threats.
+                size = sizes[r][c]
+                weight = self.cell_weight.get((r, c), 0)
+                scores[side] += BOARD_SIZE_SCORES[size] + (2 * weight if size == LARGE else weight)
+
+                # Find the piece that would actually be revealed if this piece moved.
+                revealed = EMPTY
+                for smaller_size in range(size - 1, -1, -1):
+                    revealed = int(board[r, c, smaller_size])
+                    if revealed != EMPTY:
+                        break
+
+                visible_pieces[side].append(((r, c), size, revealed))
+                if ALLOW_MOVES:
+                    largest_available[side] = max(largest_available[side], size)
+
+        # Score possible winning lines separately for each player.
         for side in (1, 2):
             other = 3 - side
             for line in self.lines:
                 gaps = [cell for cell in line if owners[cell[0]][cell[1]] != side]
-                num_gaps = len(gaps)
-                count = len(line) - num_gaps
-                blockers = [(r, c) for r, c in gaps if owners[r][c] == other]
+                count = WIN_LENGTH - len(gaps)
 
-                # A line with a blocker we cannot cover gets no completion bonus.
-                # Each coverable blocker reduces the value of the line.
-                if count and count < len(line):
-                    if all(sizes[r][c] < largest_piece[side] for r, c in blockers):
-                        # Index by gaps so this also works in the three-in-a-row variant.
-                        scores[side] += LINE_WEIGHTS[4 - num_gaps] // (4 ** len(blockers))
+                # A line is less valuable if an opponent's piece must be covered.
+                blockers = [sizes[r][c] for r, c in gaps if owners[r][c] == other]
+                if not blockers or max(blockers) < largest_available[side]:
+                    scores[side] += LINE_WEIGHTS[count] // (4 ** len(blockers))
 
-                # Penalize the opposing piece if lifting it would actually reveal our piece.
-                for r, c in blockers:
-                    if self.revealed_owner(board, r, c, sizes[r][c]) == side:
-                        scores[other] -= PIN_WEIGHTS.get(num_gaps, 0)
+                # Penalize opposing pieces that would reveal our pieces in dangerous lines.
+                if len(gaps) in PIN_WEIGHTS:
+                    for (r, c), size, revealed in visible_pieces[other]:
+                        if (r, c) in gaps and revealed == side:
+                            scores[other] -= PIN_WEIGHTS[len(gaps)]
 
-                if num_gaps != 1:
+                # A winning threat requires a line with exactly one missing square.
+                if len(gaps) != 1:
                     continue
-                dest = gaps[0]
-                r, c = dest
-                dest_size = sizes[r][c]
 
-                # Placing a reserve piece cannot uncover an opposing winning line.
-                if largest_reserve[side] > dest_size:
-                    threats[side].add(dest)
+                r, c = gaps[0]
+                gap_size = sizes[r][c]
+
+                # A reserve placement cannot expose an opponent's piece.
+                if largest_reserve[side] > gap_size:
                     if side == player:
-                        value = WIN_SCORE - (ply + 1)
-                        return value if side == our_player else -value
-                    continue
+                        # The current player can win on the very next move.
+                        return (WIN_SCORE - 1) if side == self.our_player else -(WIN_SCORE - 1)
+                    threats[side].add((r, c))
 
-                if not constants.ALLOW_MOVES:
-                    continue
+                # A visible piece outside the line may also be able to complete it.
+                # Conservatively exclude moves that reveal an opposing piece.
+                elif ALLOW_MOVES and any(
+                    size > gap_size and cell not in line and revealed != other
+                    for cell, size, revealed in visible_pieces[side]
+                ):
+                    threats[side].add((r, c))
 
-                # A board move can also win, even from inside the line if it reveals
-                # another friendly piece at its source. Verify it if it exposes an enemy.
-                for src, size, revealed in pieces[side]:
-                    if size <= dest_size or (src in line and revealed != side):
-                        continue
-                    if revealed == other:
-                        self.check_time()
-                        move = Move(src, dest, size)
-                        do_move(board, reserves, side, move)
-                        try:
-                            winner = check_winner(board, side)
-                        finally:
-                            undo_move(board, reserves, side, move)
-                        if winner != side:
-                            continue
-                    threats[side].add(dest)
-                    if side == player:
-                        value = WIN_SCORE - (ply + 1)
-                        return value if side == our_player else -value
-                    break
-
-            # Count distinct winning destinations rather than lines sharing a destination.
+            # Count distinct winning destinations instead of counting lines.
             scores[side] += THREAT_SCORE * len(threats[side])
+            if len(threats[side]) >= 2:
+                scores[side] += DOUBLE_THREAT_SCORE
 
-        # Multiple threats are dangerous but are not necessarily an unavoidable loss.
-        if len(threats[3 - player]) >= 2:
-            scores[3 - player] += DOUBLE_THREAT_SCORE
+        return scores[self.our_player] - scores[3 - self.our_player]
 
-        return scores[our_player] - scores[opponent]
-
-    def store_entry(self, key, depth, value, flag, best_move):
-        # Preserve deeper searches and exact results in preference to weaker bounds.
-        entry = self.transposition_table.get(key)
-        if entry is not None:
-            old_depth, old_value, old_flag, _ = entry
-            if old_depth > depth:
-                return
-            if old_depth == depth:
-                if old_flag == EXACT and flag != EXACT:
-                    return
-                if old_flag == flag == LOWER_BOUND and old_value >= value:
-                    return
-                if old_flag == flag == UPPER_BOUND and old_value <= value:
-                    return
-        self.transposition_table[key] = (depth, value, flag, best_move)
 
     def minimax(self, board, reserves, player, depth, alpha, beta, ply, moves=None):
         self.check_time()
@@ -359,43 +286,25 @@ class StudentAgent(Agent):
                 if (cached_flag == EXACT) or (cached_flag == LOWER_BOUND and cached_value >= beta) or (cached_flag == UPPER_BOUND and cached_value <= alpha):
                     return cached_value, cached_move
 
-        # Check terminal conditions without generating a full list of moves at every leaf.
-        # Reuse the top view for evaluation and move ordering.
-        owners, sizes = top_view(board)
-        owners, sizes = owners.tolist(), sizes.tolist()
-        view = (owners, sizes)
+        # Check if the game is over for this position. If so, return the score associated with a win for MAX or MIN.
+        is_over, winner, _ = check_endgame(board, reserves, player, ply)
 
-        # The current player wins first if the last mover uncovered their line.
-        for side in (player, 3 - player):
-            if any(all(owners[r][c] == side for r, c in line) for line in self.lines):
-                value = WIN_SCORE - ply
-                return (value if side == our_player else -value), None
-        if ply >= constants.MAX_PLIES:
-            return 0, None
-
-        minimum_size = min(sizes[r][c] for r, c in self.cells)
-        if not self.has_legal_move(reserves, player, owners, sizes, minimum_size):
-            if constants.ALLOW_MOVES:
-                value = WIN_SCORE - ply
-                return (-value if player == our_player else value), None
-            if not self.has_legal_move(reserves, 3 - player, owners, sizes, minimum_size):
+        if is_over:
+            if winner == our_player:
+                # No best_move returned because we are at a leaf. So no possible moves from here, the game is over.
+                return WIN_SCORE, None
+            elif winner == opponent:
+                return -WIN_SCORE, None
+            else:
                 return 0, None
-            # With board moves disabled, a player who cannot place a piece must pass.
-            if depth > 0:
-                value, _ = self.minimax(board, reserves, 3 - player, depth - 1,
-                                        alpha, beta, ply + 1)
-                return value, None
-            # At the horizon, evaluate with the side who can actually move next.
-            if ply + 1 >= constants.MAX_PLIES:
-                return 0, None
-            value = self.evaluate(board, reserves, 3 - player, ply + 1, view)
-            self.store_entry(key, 0, value, EXACT, None)
-            return value, None
 
         # Reached the search depth limit
         if depth == 0:
-            value = self.evaluate(board, reserves, player, ply, view)
-            self.store_entry(key, 0, value, EXACT, None)
+            # We use the evaluation function to determine the value at this position
+            # since we cannot search it to determine its value
+            value = self.evaluate(board, reserves, player)
+            self.transposition_table[key] = (0, value, EXACT, None)
+            # There is no best move from this position since we did not search it
             return value, None
 
         # Save the search window before exploring children
@@ -409,7 +318,7 @@ class StudentAgent(Agent):
             moves = get_valid_moves(board, reserves, player)
         # Order valid moves, prioritizing the best move found for this position on a previous search of it,
         # if a previous search for it exists
-        moves = self.order_moves(board, reserves, player, moves, cached_move, ply, view)
+        moves = self.order_moves(board, reserves, player, moves, cached_move)
 
         best_move = None
 
@@ -434,8 +343,6 @@ class StudentAgent(Agent):
 
                 # Alpha-beta pruning.
                 if alpha >= beta:
-                    # Remember the move that caused a cutoff for future move ordering.
-                    self.pruning_moves[ply] = move
                     break
 
         # MIN: Opponent's turn.
@@ -459,8 +366,6 @@ class StudentAgent(Agent):
 
                 # Alpha-beta pruning.
                 if alpha >= beta:
-                    # Remember the move that caused a cutoff for future move ordering.
-                    self.pruning_moves[ply] = move
                     break
 
         # Determine whether the result is exact or a bound
@@ -480,6 +385,6 @@ class StudentAgent(Agent):
             flag = EXACT
 
         # Store the search result and best move.
-        self.store_entry(key, depth, best_value, flag, best_move)
+        self.transposition_table[key] = (depth, best_value, flag, best_move)
 
         return best_value, best_move
