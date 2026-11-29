@@ -36,7 +36,7 @@ class StudentAgent(Agent):
                player, opponent - your player number (1 or 2) and the other one.
         """
         start = time.perf_counter()
-        self.deadline = start + max(0.0, constants.STEP_TIME_LIMIT - 0.3)
+        self.deadline = start + max(0.0, constants.STEP_TIME_LIMIT - 0.15)
         ply = 2 * self.turns + player - 1
         self.turns += 1
         self.killers = {}
