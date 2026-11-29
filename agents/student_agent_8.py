@@ -230,11 +230,12 @@ class StudentAgent(Agent):
 
         cached_move = None
 
+        
         if entry is not None:
             cached_depth, cached_value, cached_flag, cached_move = entry
 
-            # Only reuse the value if the previous search was deep enough.
-            if cached_depth >= depth:
+            # Only reuse the value if the previous search was deep enough and we are not at the root
+            if cached_depth >= depth and ply != self.ply:
                 if (cached_flag == EXACT) or (cached_flag == LOWER_BOUND and cached_value >= beta) or (cached_flag == UPPER_BOUND and cached_value <= alpha):
                     return cached_value, cached_move
 
