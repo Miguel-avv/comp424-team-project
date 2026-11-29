@@ -77,7 +77,7 @@ class StudentAgent(Agent):
         self.our_player = None
         self.deadline = None
         self.transposition_table = {}
-        self.lines = []
+        self.lines = None
         self.cell_weight = {}
         self.pruning_moves = {}
 
