@@ -100,7 +100,7 @@ class StudentAgent(Agent):
         if self.lines is None:
             self.lines = [line for line in LINES[WIN_LENGTH] if all(board[r, c, 0] != OBSTACLE for r, c in line)]
 
-            # Squares belonging to more winning lines are more valuable.
+            # Assign weights to cells based on how many potential winning lines they are apart of
             for line in self.lines:
                 for cell in line:
                     self.cell_weight[cell] = self.cell_weight.get(cell, 0) + 2
@@ -143,33 +143,48 @@ class StudentAgent(Agent):
 
         return best_move
 
-    def order_moves(self, board, reserves, player, moves, cached_move=None):
+    def order_moves(self, board, player, moves, cached_move=None):
         self.check_time()
         opponent = 3 - player
         owners, _ = top_view(board)
+        # Python lists are faster than NumPy arrays for individual lookups which this function does a lot
         owners = owners.tolist()
 
-        # Find potential winning and blocking destinations for the current player.
+        # Find potential winning and blocking destinations for the current player
         winning_squares = set()
         blocking_squares = set()
 
         for line in self.lines:
-            our_gaps = [cell for cell in line if owners[cell[0]][cell[1]] != player]
-            opponent_gaps = [cell for cell in line if owners[cell[0]][cell[1]] != opponent]
+            our_gaps = []
+            opponent_gaps = []
+            for cell in line:
+                r, c = cell
+                owner = owners[r][c]
+
+                if owner != player:
+                    our_gaps.append(cell)
+
+                if owner != opponent:
+                    opponent_gaps.append(cell)
 
             if len(our_gaps) == 1:
                 winning_squares.add(our_gaps[0])
             if len(opponent_gaps) == 1:
                 blocking_squares.add(opponent_gaps[0])
 
-        # Order moves without simulating them. Each criterion takes priority over the next.
-        # Winning and blocking destinations are only hints, not guaranteed outcomes.
+        # Order the moves in order of the following criteria 
         return sorted(moves, key=lambda move: (
+            # The move is the cached best move for this position
             move == cached_move,
+            # The move targets a potential winning square
             move.dest in winning_squares,
+            # The move targets a potential winning square for the opponent
             move.dest in blocking_squares,
+            # The move covers an opponent piece
             owners[move.dest[0]][move.dest[1]] == opponent,
+            # The move places/moves a piece into a square that belongs to more potential winning lines
             self.cell_weight.get(move.dest, 0),
+            # The move places/moves a larger piece
             move.size
         ), reverse=True)
 
@@ -177,41 +192,55 @@ class StudentAgent(Agent):
         owners, sizes = top_view(board)
         owners, sizes = owners.tolist(), sizes.tolist()
 
-        # Keep a separate score for each player, then return the difference.
+        # We keep lists of size 3 so that we can access them using the player numbers (1, 2).
+        # The values at index 0 of these lists are just dummy values added for convenience.
+
+        # The scores of each player. We keep both and then return the difference.
         scores = [0, 0, 0]
+        # The largest piece size each player has in their reserve
         largest_reserve = [-1, -1, -1]
+        # The largest piece size each player has available to move (in reserve or on board)
         largest_available = [-1, -1, -1]
+        # All visible pieces on the board for each player, storing their
+        # coordinates, size, and the owner of the piece directly underneath.
         visible_pieces = [[], [], []]
+        # Squares that can complete a winning line
         threats = [set(), set(), set()]
 
         # Score pieces in reserve and find the largest reserve piece for each player.
         for side in (1, 2):
             for size in range(NUM_SIZES):
                 count = int(reserves[side, size])
+                # Add points to the score for each piece in the reserve dependent on the size of the piece.
+                # Larger pieces in reserve are more useful.
                 scores[side] += count * RESERVE_SIZE_SCORES[size]
                 if count > 0:
                     largest_reserve[side] = size
             largest_available[side] = largest_reserve[side]
 
-        # Score each visible piece once, including the importance of its square.
+        # Score each visible piece once, based on its positional advantage and size
         for r in range(BOARD_SIZE):
             for c in range(BOARD_SIZE):
                 side = owners[r][c]
+                # Obstacle or empty square
                 if side not in (1, 2):
                     continue
 
                 size = sizes[r][c]
                 weight = self.cell_weight.get((r, c), 0)
+                # Large pieces are rewarded more since they are more secure (cannot be covered)
                 scores[side] += BOARD_SIZE_SCORES[size] + (2 * weight if size == LARGE else weight)
 
-                # Find the piece that would actually be revealed if this piece moved.
-                revealed = EMPTY
+                # Find the owner of the piece that would be revealed if this piece moved
+                revealed_player = 0
                 for smaller_size in range(size - 1, -1, -1):
-                    revealed = int(board[r, c, smaller_size])
-                    if revealed != EMPTY:
+                    revealed_player = int(board[r, c, smaller_size])
+                    if revealed_player != 0:
                         break
 
-                visible_pieces[side].append(((r, c), size, revealed))
+                visible_pieces[side].append(((r, c), size, revealed_player))
+                # If moving pieces already on the board is allowed, update the largest available piece
+                # the given player has in play
                 if ALLOW_MOVES:
                     largest_available[side] = max(largest_available[side], size)
 
@@ -219,43 +248,68 @@ class StudentAgent(Agent):
         for side in (1, 2):
             other = 3 - side
             for line in self.lines:
+                # The cells that do not belong to the given player in the current line
                 gaps = [cell for cell in line if owners[cell[0]][cell[1]] != side]
+                # The number of cells that belong to the given player in the current line
                 count = WIN_LENGTH - len(gaps)
 
-                # A line is less valuable if an opponent's piece must be covered.
+                # The sizes of other's pieces in the current line
                 blockers = [sizes[r][c] for r, c in gaps if owners[r][c] == other]
+                # Only score the line if it contains no opposing pieces or if all
+                # opposing pieces can potentially be covered by an available piece.
+                # Reduce the value of the line by a factor of 4 for each opposing
+                # piece, since these pieces make completing the line more difficult.
                 if not blockers or max(blockers) < largest_available[side]:
                     scores[side] += LINE_WEIGHTS[count] // (4 ** len(blockers))
 
-                # Penalize opposing pieces that would reveal our pieces in dangerous lines.
+                # If given player is only one or two squares away from a winning line,
+                # penalize the other player's pieces that are blocking this line since
+                # moving their piece(s) would create a strong potential winning line for the given player.
                 if len(gaps) in PIN_WEIGHTS:
-                    for (r, c), size, revealed in visible_pieces[other]:
-                        if (r, c) in gaps and revealed == side:
+                    for (r, c), size, player_revealed in visible_pieces[other]:
+                        if (r, c) in gaps and player_revealed == side:
                             scores[other] -= PIN_WEIGHTS[len(gaps)]
 
                 # A winning threat requires a line with exactly one missing square.
                 if len(gaps) != 1:
                     continue
 
+                # The only gap in the current line
                 r, c = gaps[0]
+                # The size of the piece in the sole gap (-1 if gap square is empty)
                 gap_size = sizes[r][c]
 
                 # A reserve placement cannot expose an opponent's piece.
                 if largest_reserve[side] > gap_size:
+                    # If the player whose line we are currently evaluating is the one
+                    # whose turn it is to move right now, they are able to win on their next turn.
+                    # We return a value slightly below an actual winning score to distinguish that
+                    # one of the player's can imminently win, but the position itself is not currently a win.
                     if side == player:
-                        # The current player can win on the very next move.
-                        return (WIN_SCORE - 1) if side == self.our_player else -(WIN_SCORE - 1)
+                        # If the player who can win on their next move is the one our agent controls, 
+                        # return a positive score, otherwise, return a negative score.
+                        if side == self.our_player:
+                            return WIN_SCORE - 1
+                        else:
+                            return -(WIN_SCORE - 1)
+                    # If the player whose line we are evaluating is not the one whose turn it currently is,
+                    # there is still a potential for this line to be blocked, so we record it as a threat.
+                    # We simply record the square which represents the threat.
                     threats[side].add((r, c))
 
-                # A visible piece outside the line may also be able to complete it.
+                # A visible piece outside the line may also be able to complete it, but it is not guarenteed like above.
                 # Conservatively exclude moves that reveal an opposing piece.
                 elif ALLOW_MOVES and any(
-                    size > gap_size and cell not in line and revealed != other
-                    for cell, size, revealed in visible_pieces[side]
+                    size > gap_size
+                    and (cell not in line or player_revealed == side)
+                    and player_revealed != other
+                    for cell, size, player_revealed in visible_pieces[side]
                 ):
                     threats[side].add((r, c))
 
-            # Count distinct winning destinations instead of counting lines.
+            # Score the squares that could complete a winning line.
+            # The score is based on the number of squares that could complete winning lines
+            # since more immediate threats are harder for an opponent to block.
             scores[side] += THREAT_SCORE * len(threats[side])
             if len(threats[side]) >= 2:
                 scores[side] += DOUBLE_THREAT_SCORE
@@ -318,7 +372,7 @@ class StudentAgent(Agent):
             moves = get_valid_moves(board, reserves, player)
         # Order valid moves, prioritizing the best move found for this position on a previous search of it,
         # if a previous search for it exists
-        moves = self.order_moves(board, reserves, player, moves, cached_move)
+        moves = self.order_moves(board, player, moves, cached_move)
 
         best_move = None
 
