@@ -36,7 +36,7 @@ class StudentAgent(Agent):
                player, opponent - your player number (1 or 2) and the other one.
         """
         start = time.perf_counter()
-        self.deadline = start + max(0.0, constants.STEP_TIME_LIMIT - 0.15)
+        self.deadline = start + max(0.0, constants.STEP_TIME_LIMIT - 0.30)
         ply = 2 * self.turns + player - 1
         self.turns += 1
         self.killers = {}
@@ -82,6 +82,7 @@ class StudentAgent(Agent):
             self.last_depth = depth
             if abs(score) >= WIN - constants.MAX_PLIES:   # forced result found
                 break
+        print(f"AGENT10_DEPTH {self.last_depth}")  # ADD THIS LINE
         return best
 
     def do_move(self, board, reserves, player, move):
