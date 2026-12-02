@@ -45,6 +45,12 @@ class SearchTimeout(Exception):
 # Used to select all valid board positions during bitwise operations.
 FULL_BOARD = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
 
+# For a 4x4 board, there are 16 squares, so 2^16 possible masks.
+# We create a lookup table so that, for any given bit representation of the board,
+# we can access the selected squares easily. Pre-computing it means we don't have to repeatedly
+# call iter_bits inside minimax. This is a trade-off in terms of space though.
+BIT_LOOKUP = tuple(tuple(iter_bits(mask)) for mask in range(FULL_BOARD + 1))
+
 
 # Converts the original 4 × 4 × 3 (row x col x piece_size) NumPy array provided by the game simulator
 # into the bitboard representation
@@ -84,13 +90,6 @@ def iter_bits(mask):
         mask ^= bit
 
 
-# For a 4x4 board, there are 16 squares, so 2^16 possible masks.
-# We create a lookup table so that, for any given bit representation of the board,
-# we can access the selected squares easily. Pre-computing it means we don't have to repeatedly
-# call iter_bits inside minimax. This is a trade-off in terms of space though.
-BIT_LOOKUP = tuple(tuple(iter_bits(mask)) for mask in range(FULL_BOARD + 1))
-
-
 # Returns 6 bitboards representing only the visible pieces on the board
 def visible_masks(board):
     # Get all large and medium pieces belonging to either player
@@ -116,24 +115,36 @@ def destination_masks(board, obstacle):
     return (free & ~small_medium_large,
             free & ~medium_large, free & ~large)
 
-
+# Gets all moves available to the current player for the given game state.
+# Each move is represented as (source mask, destination mask, piece size).
+# A source mask of 0 indicates a placement from the reserves.
 def get_valid_moves(board, reserves, player, obstacle, allow_moves):
-    # Moves store single-bit source and destination masks; zero source means reserve.
+    # Get the bitmasks representing the squares where small, medium, and large pieces can be placed, respectively
     destinations = destination_masks(board, obstacle)
-    targets = tuple(BIT_LOOKUP[mask] for mask in destinations)
-    moves = [(0, dst, size) for size in range(3) if reserves[player][size] > 0
-             for dst in targets[size]]
+    # Extract the single bit bitmasks representing the available destination squares for each piece size
+    available_squares_per_size = tuple(BIT_LOOKUP[mask] for mask in destinations)
+    # Get the moves involving placing a piece from the reserve
+    moves = [(0, dst, size) for size in range(3) if reserves[player][size] > 0 for dst in available_squares_per_size[size]]
+
     if allow_moves:
         offset = (player - 1) * 3
         visible = visible_masks(board)
+        # Get the current player's visible pieces of each size
         small, medium, large = visible[offset:offset + 3]
-        # Preserve the original helper's row-major source ordering.
-        for src in BIT_LOOKUP[small | medium | large]:
+        # Get a bitmask representing all the given player's visible pieces on the board
+        all_visible_bitmask = small | medium | large
+
+        # For each bitmask representing only a single visible piece, 
+        # get all potential moves involving moving that piece
+        for src in BIT_LOOKUP[all_visible_bitmask]:
+            # Get the size of the piece
             size = 2 if src & large else 1 if src & medium else 0
-            moves.extend((src, dst, size) for dst in targets[size])
+            moves.extend((src, dst, size) for dst in available_squares_per_size[size])
+
     return moves
 
 
+# Convert a move using our bit representations into a move object that the simulator recognizes
 def to_move(move):
     src, dst, size = move
     return Move(divmod(src.bit_length() - 1, BOARD_SIZE) if src else None,
