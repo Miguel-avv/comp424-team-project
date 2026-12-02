@@ -165,7 +165,7 @@ class StudentAgent(Agent):
 
         # A cutoff at greater remaining depth saves more search work.
         key = (player, move)
-        self.move_history[key] = self.move_history.get(key, 0) + depth * depth
+        self.move_history[key] = self.move_history.get(key, 0) + (depth * depth)
 
     def order_moves(self, board, player, moves, ply, cached_move=None):
         self.check_time()
