@@ -33,7 +33,7 @@ THREAT_SCORE = 200
 # since multiple simultaneous threats are harder to defend against
 DOUBLE_THREAT_SCORE = 800
 
-TIME_MARGIN = 0.1
+TIME_MARGIN = 0.2
 TABLE_LIMIT = 200000
 
 # Transposition table flags
