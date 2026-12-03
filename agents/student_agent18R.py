@@ -12,16 +12,12 @@ WIN_SCORE = 1_000_000
 # Scores for visible pieces on the board and pieces in reserve based on size
 BOARD_SIZE_SCORES = [-179, 128, 44]
 RESERVE_SIZE_SCORES = [-154, 146, 54]
-
 # Scores for having 0, 1, 2, or 3 of our pieces in a line
 LINE_WEIGHTS = [0, -34, -48, 123, 0]
-
 BURIED_SIZE_SCORES = [-350, -15, 10]
-
 # Penalties for having a piece that is pinned in place, where moving the piece would reveal either
 # an opponent winning line, or an opponent line of 3, respectively
 PIN_WEIGHTS = {1: 80, 2: 15}
-
 # Bonus for each distinct square where a player could complete a winning line
 THREAT_SCORE = 200
 
@@ -264,7 +260,7 @@ class StudentAgent(Agent):
 
         # Always have a legal fallback move.
         best_move = moves[0]
-
+        completed_depth = 0
         try:
             # Filter root moves once, rather than repeating the same work at
             # every iterative-deepening depth. Keep a safe fallback if possible.
@@ -291,7 +287,7 @@ class StudentAgent(Agent):
                 beta = float("inf")
 
                 iteration_best_value, iteration_best_move = self.minimax(board, reserves, player, depth, alpha, beta, self.ply, moves)
-
+                completed_depth = depth
                 # Prefer the result of a completed iteration when available.
                 if iteration_best_move is not None:
                     best_move = iteration_best_move
@@ -310,7 +306,7 @@ class StudentAgent(Agent):
 
         # We only play every other turn
         self.ply += 2
-
+        print(f"SEARCH_DEPTH {completed_depth}", flush=True)
         return to_move(best_move)
 
     def find_winning_move(self, board, reserves, player):
