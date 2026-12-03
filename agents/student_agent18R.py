@@ -306,7 +306,7 @@ class StudentAgent(Agent):
 
         # We only play every other turn
         self.ply += 2
-        print(f"SEARCH_DEPTH {completed_depth}", flush=True)
+       #print(f"SEARCH_DEPTH {completed_depth}", flush=True)
         return to_move(best_move)
 
     def find_winning_move(self, board, reserves, player):
