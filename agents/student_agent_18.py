@@ -16,6 +16,9 @@ RESERVE_SIZE_SCORES = [1, 2, 4]
 # Scores for having 0, 1, 2, or 3 of our pieces in a line
 LINE_WEIGHTS = [0, 3, 20, 500, 0]
 
+# Weight added to a cell for each potential winning line it is part of
+CELL_WEIGHT = 2
+
 # Penalties for having a piece that is pinned in place, where moving the piece would reveal either
 # an opponent winning line, or an opponent line of 3, respectively
 PIN_WEIGHTS = {1: 80, 2: 15}
@@ -44,6 +47,18 @@ class SearchTimeout(Exception):
 # Integer bitmask with all board positions set to 1.
 # Used to select all valid board positions during bitwise operations.
 FULL_BOARD = (1 << (BOARD_SIZE * BOARD_SIZE)) - 1
+
+# Takes in a mask of the form 001001, for example, and extracts
+# each set bit individually (yields 000001 followed by 001000).
+def iter_bits(mask):
+    # While there are still set bits to extract
+    while mask:
+        # Extract the least significant set bit
+        bit = mask & -mask
+        yield bit
+
+        # Remove the bit from the mask i.e. change it from 1 to 0
+        mask ^= bit
 
 # For a 4x4 board, there are 16 squares, so 2^16 possible masks.
 # We create a lookup table so that, for any given bit representation of the board,
@@ -75,19 +90,6 @@ def from_arrays(board, reserves):
                 elif owner == OBSTACLE:
                     obstacle |= square_mask
     return bitboards, reserves.tolist(), obstacle
-
-
-# Takes in a mask of the form 001001, for example, and extracts
-# each set bit individually (yields 000001 followed by 001000).
-def iter_bits(mask):
-    # While there are still set bits to extract
-    while mask:
-        # Extract the least significant set bit
-        bit = mask & -mask
-        yield bit
-
-        # Remove the bit from the mask i.e. change it from 1 to 0
-        mask ^= bit
 
 
 # Returns 6 bitboards representing only the visible pieces on the board
@@ -181,16 +183,23 @@ class StudentAgent(Agent):
         self.deadline = None
         self.transposition_table = {}
         self.lines = None
-        self.cell_weight = {}
+        self.cell_weights = {}
+        # Maps each square's single-bit mask to the possible winning
+        # line masks that contain that square, excluding blocked lines.
         self.cell_lines = {}
         self.mask_weights = None
-        # Remember two cutoff-causing moves per search ply, and their historical success.
+        # Remember two cutoff-causing moves per search ply
         self.killer_moves = {}
+        # Track the historical cutoff success of each player's moves across all search plies
         self.move_history = {}
-        # Best fully searched root move in the current iteration.
+        # Best root move among the searches that have finished
+        # in the current iterative deepening iteration
         self.partial_best_move = None
+        # Value associated with the current partial_best_move
         self.partial_best_value = -float("inf")
-        self.root_preferred_move = None
+        # Best move from the previous fully completed iteration of iterative deepening.
+        # Stored so that we can explore this move first on the next iteration.
+        self.prev_iteration_best_move = None
 
     def check_time(self):
         if time.perf_counter() >= self.deadline:
@@ -198,55 +207,59 @@ class StudentAgent(Agent):
 
     def step(self, board, reserves, player, opponent):
         start = time.perf_counter()
-        # Never reuse partial results from a previous turn.
+        # Reset results between turns
         self.partial_best_move = None
         self.partial_best_value = -float("inf")
-        self.root_preferred_move = None
+        self.prev_iteration_best_move = None
 
+        # Initialized once at the beginning of the game
         if self.ply is None:
             self.ply = 0 if player == 1 else 1
+            self.our_player = player
+
+            # Game configurations
+            self.allow_moves = constants.ALLOW_MOVES
+            self.win_length = constants.WIN_LENGTH
 
         self.deadline = start + STEP_TIME_LIMIT - TIME_MARGIN
+
         board, reserves, self.obstacle = from_arrays(board, reserves)
-        self.allow_moves = constants.ALLOW_MOVES
-        self.win_length = constants.WIN_LENGTH
-        self.our_player = player
 
         # Killer moves are relative to the current root so we keep them across iterations only, not across turns
         self.killer_moves.clear()
-        # Reduce old history scores so recent cutoffs are more influential.
+        # Reduce old history scores so recent cutoffs are more influential
         self.move_history = {key: score // 2 for key, score in self.move_history.items() if score > 1}
+
         if len(self.transposition_table) > TABLE_LIMIT:
             self.transposition_table.clear()
 
         # Determine possible winning lines by finding all lines that don't contain the obstacle.
         # The obstacle doesn't move throughout the game, so we only do this once at the start.
         if self.lines is None:
+            # Lines are represented by bitmasks where only the bits corresponding
+            # to the squares in the line are set to 1.
             self.lines = [sum(1 << (r * BOARD_SIZE + c) for r, c in line)
                           for line in LINES[self.win_length]]
+            # We exclude the lines containing the obstacle since these can never be winning lines.
             self.lines = [line for line in self.lines if not line & self.obstacle]
 
             # Assign weights to cells based on how many potential winning lines they are apart of
             for line in self.lines:
                 for cell in BIT_LOOKUP[line]:
-                    self.cell_weight[cell] = self.cell_weight.get(cell, 0) + 2
+                    self.cell_weights[cell] = self.cell_weights.get(cell, 0) + CELL_WEIGHT
 
-            # For a changed square, only these lines can become new wins.
-            self.cell_lines = {
-                cell: tuple(line for line in self.lines if line & cell)
-                for cell in BIT_LOOKUP[FULL_BOARD]
-            }
+            # Get the potential winning lines that go through each cell on the board
+            self.cell_lines = {cell: tuple(line for line in self.lines if line & cell) for cell in BIT_LOOKUP[FULL_BOARD]}
 
             # Sum the positional weights for every possible set of squares.
-            # Removing one set bit gives a smaller mask whose sum is already known.
             self.mask_weights = [0] * (FULL_BOARD + 1)
             for mask in range(1, FULL_BOARD + 1):
+                # Get the least significant set bit
                 bit = mask & -mask
-                self.mask_weights[mask] = (
-                    self.mask_weights[mask ^ bit] + self.cell_weight.get(bit, 0)
-                )
+                # Get the value of the mask excluding the current square and then add the positional weight of the current square
+                self.mask_weights[mask] = (self.mask_weights[mask ^ bit] + self.cell_weights.get(bit, 0))
 
-        # An immediate win is optimal; return it without iterative deepening.
+        # If we can immediately win from this position, return a winning move
         winning_move = self.find_winning_move(board, reserves, player)
         if winning_move is not None:
             self.ply += 2
@@ -263,33 +276,33 @@ class StudentAgent(Agent):
         best_move = moves[0]
 
         try:
-            # Filter root moves once, rather than repeating the same work at
-            # every iterative-deepening depth. Keep a safe fallback if possible.
+            # If the opponent will have another turn after us and they can win on their turn, find moves that
+            # can block the opponent's imminent win, if possible
             if self.ply + 1 < MAX_PLIES and self.find_winning_move(board, reserves, opponent) is not None:
-                moves, losing_move, _ = self.filter_defences(
-                    board, reserves, player, moves
-                )
+                moves, losing_move, _ = self.filter_defences(board, reserves, player, moves)
+                # If no blocking move exists, return a move that delays the loss
                 if not moves:
-                    # All legal moves lose; prefer one that delays the loss.
                     self.ply += 2
                     return to_move(losing_move)
+
+                # Our fallback move should be one that blocks the opponent's imminent win
                 best_move = moves[0]
 
             depth = 1
 
             # Keep increasing the search depth until we run out of time or until we reach the ply limit.
             while depth <= MAX_PLIES - self.ply:
-                # Keep the previous completed iteration's best move first,
-                # and collect fresh partial results for this depth.
-                self.root_preferred_move = best_move if depth > 1 else None
+                # Keep the previous completed iteration's best move and collect fresh partial results for this depth.
+                self.prev_iteration_best_move = best_move if depth > 1 else None
                 self.partial_best_move = None
                 self.partial_best_value = -float("inf")
+
                 alpha = -float("inf")
                 beta = float("inf")
 
                 iteration_best_value, iteration_best_move = self.minimax(board, reserves, player, depth, alpha, beta, self.ply, moves)
 
-                # Prefer the result of a completed iteration when available.
+                # The best move found for this search depth should be the fallback for the next depth
                 if iteration_best_move is not None:
                     best_move = iteration_best_move
 
@@ -300,8 +313,8 @@ class StudentAgent(Agent):
                 depth += 1
 
         except SearchTimeout:
-            # A completed root child can still provide useful information
-            # even if the rest of this iteration did not finish.
+            # If the current iteration times out, use the best root move
+            # among those that have been fully searched at this depth.
             if self.partial_best_move is not None:
                 best_move = self.partial_best_move
 
@@ -310,36 +323,36 @@ class StudentAgent(Agent):
 
         return to_move(best_move)
 
+    # Find a winning move if one exists
     def find_winning_move(self, board, reserves, player):
-        """Return one exact winning move, or None, from a nonterminal board.
-
-        A winning move must fill the only missing square of a winning line.
-        A board move must also preserve that line at its source and must not
-        uncover an opponent win (the opponent wins simultaneous lines).
-        """
         visible = visible_masks(board)
         offset = (player - 1) * 3
         other_offset = (2 - player) * 3
         small, medium, large = visible[offset:offset + 3]
         own = small | medium | large
-        other = (visible[other_offset] | visible[other_offset + 1]
-                 | visible[other_offset + 2])
+        other_small, other_medium, other_large = visible[other_offset:other_offset + 3]
+        other = other_small | other_medium | other_large
         all_large = board[2] | board[5]
         all_medium = board[1] | board[4]
         all_small = board[0] | board[3]
         own_reserves = reserves[player]
         own_visible = (small, medium, large)
 
-        # The reveal masks are only needed if a board movement might win.
+        # Represent the squares with a visible friendly piece, 
+        # which would reveal another friendly piece or an opponent piece, respectively, when moved.
         reveals_own = reveals_other = None
         for line in self.lines:
             gap = line & ~own
+            # If the line is more than one square away from winning or it's one square away
+            # but an opponent's large piece is filling that square, then given player cannot win with this line.
             if gap.bit_count() != 1 or gap & all_large:
                 continue
-            # The winning line excludes the obstacle, and gap is a single bit.
-            # A large piece cannot be covered; other sizes require a larger filler.
+
+            # Determine the size of the piece in the gap. 1 if medium, 0 if small, -1 if square is empty.
             gap_size = 1 if gap & all_medium else 0 if gap & all_small else -1
 
+            # If there is a piece in this player's reserve large enough to place in the gap square,
+            # return this as a winning move.
             for size in range(gap_size + 1, 3):
                 if own_reserves[size] > 0:
                     return (0, gap, size)
@@ -348,14 +361,17 @@ class StudentAgent(Agent):
                 continue
 
             if reveals_own is None:
-                # Moving a medium exposes a small piece. Moving a large exposes
-                # a medium first, or a small if no medium is underneath it.
-                reveals_own = ((medium & board[offset]) |
-                               (large & (board[offset + 1] |
-                                         (board[offset] & ~all_medium))))
-                reveals_other = ((medium & board[other_offset]) |
-                                 (large & (board[other_offset + 1] |
-                                           (board[other_offset] & ~all_medium))))
+                medium_reveals_own_small = medium & board[offset]
+                large_reveals_own_medium = large & board[offset + 1]
+                large_reveals_own_small = large & board[offset] & ~all_medium
+
+                reveals_own = (medium_reveals_own_small | large_reveals_own_medium | large_reveals_own_small)
+
+                medium_reveals_other_small = medium & board[other_offset]
+                large_reveals_other_medium = large & (board[other_offset + 1])
+                large_reveals_other_small = large & board[other_offset] & ~all_medium
+
+                reveals_other = medium_reveals_other_small | large_reveals_other_medium | large_reveals_other_small
 
             # Moving from inside the winning line is fine only if another
             # piece belonging to us is revealed at the source.
@@ -372,36 +388,35 @@ class StudentAgent(Agent):
                 other_after = other & ~gap
                 for src in BIT_LOOKUP[candidates & reveals_other]:
                     new_other = other_after | src
+                    # If no line through src is a winning line for other, then the given player
+                    # is safe to move their piece from src to complete a winning line.
                     if not any(new_other & ln == ln for ln in self.cell_lines[src]):
                         return (src, gap, size)
         return None
 
-    def move_winner(self, board, player, move):
-        """Winner after an applied move from a nonterminal position (0 if none)."""
+    # Find the winner after move has been made by player. Return 0 if the move does not result in a win for either player.
+    def winner_after_move(self, board, player, move):
         src, dst, _ = move
         visible = visible_masks(board)
         offset = (player - 1) * 3
         other_offset = (2 - player) * 3
-        other = (visible[other_offset] | visible[other_offset + 1]
-                 | visible[other_offset + 2])
-        # Check the opponent first: uncovering their win takes precedence.
-        if src & other:
+        other_squares = (visible[other_offset] | visible[other_offset + 1] | visible[other_offset + 2])
+        # Check if the opponent wins first since they take precedence.
+        if src & other_squares:
             for line in self.cell_lines[src]:
-                if other & line == line:
+                if other_squares & line == line:
                     return 3 - player
-        own = visible[offset] | visible[offset + 1] | visible[offset + 2]
+        own_squares = visible[offset] | visible[offset + 1] | visible[offset + 2]
         for line in self.cell_lines[dst]:
-            if own & line == line:
+            if own_squares & line == line:
                 return player
         return 0
 
+    # Returns all moves that do not result in an immediate win for the other player.
+    # If all moves result in a loss, choose the losing move that delays the loss the longest
+    # (i.e. prefer to lose on the other player's next turn rather than on the current turn by uncovering
+    # one of the other player's winning lines).
     def filter_defences(self, board, reserves, player, moves):
-        """Keep all moves that avoid an immediate opponent win.
-
-        Call only from a nonterminal position with at least two plies left.
-        If no defence exists, return a legal losing move and how many plies
-        until it loses (prefer losing on their next move to losing on ours).
-        """
         safe_moves = []
         losing_move = moves[0] if moves else None
         loss_distance = 1
@@ -410,7 +425,7 @@ class StudentAgent(Agent):
             self.check_time()
             do_move(board, reserves, player, move)
             try:
-                winner = self.move_winner(board, player, move)
+                winner = self.winner_after_move(board, player, move)
                 if winner == player:
                     safe_moves.append(move)
                 elif winner == opponent:
@@ -424,6 +439,7 @@ class StudentAgent(Agent):
                 undo_move(board, reserves, player, move)
         return safe_moves, losing_move, loss_distance
 
+    # Update the killer and history heuristics when pruning occurs
     def record_cutoff(self, player, move, depth, ply):
         # Keep the two most recent distinct killer moves at this search ply.
         search_ply = ply - self.ply
@@ -437,29 +453,31 @@ class StudentAgent(Agent):
 
         # A cutoff at greater remaining depth saves more search work.
         key = (player, move)
-        self.move_history[key] = self.move_history.get(key, 0) + depth * depth
+        self.move_history[key] = self.move_history.get(key, 0) + (depth * depth)
+
 
     def order_moves(self, board, player, moves, ply, cached_move=None):
         self.check_time()
-        opponent = 3 - player
+
         visible = visible_masks(board)
-        own = visible[0] | visible[1] | visible[2]
-        other = visible[3] | visible[4] | visible[5]
-        if player == 2:
-            own, other = other, own
+        offset = (player - 1) * 3
+        other_offset = (2 - player) * 3
+
+        own_squares = (visible[offset] | visible[offset + 1] | visible[offset + 2])
+
+        other_squares = (visible[other_offset] | visible[other_offset + 1] | visible[other_offset + 2])
 
         # Find potential winning and blocking destinations for the current player
         winning_squares = 0
         blocking_squares = 0
         for line in self.lines:
-            our_gaps = line & ~own
-            opponent_gaps = line & ~other
+            our_gaps = line & ~own_squares
+            opponent_gaps = line & ~other_squares
             if our_gaps.bit_count() == 1:
                 winning_squares |= our_gaps
             if opponent_gaps.bit_count() == 1:
                 blocking_squares |= opponent_gaps
 
-        # Killer moves are indexed by distance from the current root.
         killers = self.killer_moves.get(ply - self.ply, ())
 
         # Order the moves in order of the following criteria 
@@ -475,19 +493,17 @@ class StudentAgent(Agent):
             # The move has historically caused pruning for this player
             self.move_history.get((player, move), 0),
             # The move covers an opponent piece
-            bool(move[1] & other),
+            bool(move[1] & other_squares),
             # The move places/moves a piece into a square that belongs to more potential winning lines
-            self.cell_weight.get(move[1], 0),
+            self.cell_weights.get(move[1], 0),
             # The move places/moves a larger piece
             move[2]
         ), reverse=True)
 
-    def evaluate(self, board, reserves, player):
+    def evaluate(self, board, reserves):
         visible = visible_masks(board)
-        owners = (0, visible[0] | visible[1] | visible[2],
-                  visible[3] | visible[4] | visible[5])
-        sizes = (visible[0] | visible[3], visible[1] | visible[4],
-                 visible[2] | visible[5])
+        owners = (0, visible[0] | visible[1] | visible[2], visible[3] | visible[4] | visible[5])
+        sizes = (visible[0] | visible[3], visible[1] | visible[4], visible[2] | visible[5])
         scores = [0, 0, 0]
         largest_reserve = [-1, -1, -1]
         largest_available = [-1, -1, -1]
@@ -514,8 +530,8 @@ class StudentAgent(Agent):
                 if self.allow_moves and pieces:
                     largest_available[side] = max(largest_available[side], size)
 
-            # Find the owner of the piece that would be revealed if this piece moved
-            # Medium pieces reveal small pieces; large pieces reveal medium first.
+            # Find the owner of the piece that would be revealed if this piece moved.
+            # Medium pieces reveal small pieces. Large pieces reveal medium first.
             medium = visible[offset + 1]
             large = visible[offset + 2]
             no_medium = ~(board[1] | board[4])
@@ -524,10 +540,8 @@ class StudentAgent(Agent):
                 revealed[side][underneath] = (medium & board[base]) | (
                     large & (board[base + 1] | (no_medium & board[base])))
 
-        # Masks of pieces at least as large as a possible filler.
-        # A piece of equal size cannot be covered either.
-        uncoverable = (sizes[0] | sizes[1] | sizes[2],
-                       sizes[1] | sizes[2], sizes[2])
+        # Occupied squares that cannot be covered by small, medium, and large pieces, respectively.
+        uncoverable = (sizes[0] | sizes[1] | sizes[2], sizes[1] | sizes[2], sizes[2])
 
         # Score possible winning lines separately for each player.
         for side in (1, 2):
@@ -553,8 +567,6 @@ class StudentAgent(Agent):
                 gap_size = 2 if gaps & sizes[2] else 1 if gaps & sizes[1] else 0 if gaps & sizes[0] else -1
                 # A reserve placement cannot expose an opponent's piece.
                 if largest_reserve[side] > gap_size:
-                    # Exact immediate wins are handled in minimax, not by a
-                    # special score from the heuristic evaluation.
                     threats[side] |= gaps
                 elif self.allow_moves:
                     # A piece may move from outside the line, or reveal a friendly
@@ -571,55 +583,63 @@ class StudentAgent(Agent):
 
         return scores[self.our_player] - scores[3 - self.our_player]
 
+
+    # Check whether a legal move exists for player
     def has_legal_move(self, board, reserves, player, destinations=None, visible=None):
         if destinations is None:
             destinations = destination_masks(board, self.obstacle)
         if visible is None:
             visible = visible_masks(board)
         offset = (player - 1) * 3
-        # A destination strictly smaller than the moving piece cannot be its source.
+        
         for size in range(3):
             if destinations[size] and (reserves[player][size] > 0 or
                     (self.allow_moves and visible[offset + size])):
                 return True
         return False
 
+    # Checks whether the game is over and returns the winner, if one exists
     def check_endgame(self, board, reserves, player, ply, last_move=None):
         if last_move is not None:
             # The parent position was nonterminal, so only lines through the
             # last move's source or destination can have become winning lines.
-            winner = self.move_winner(board, 3 - player, last_move)
+            winner = self.winner_after_move(board, 3 - player, last_move)
             if winner:
                 return True, winner
         else:
-            # At the root (or after a pass), inspect all winning lines.
+            # At the root, inspect all winning lines.
             visible = visible_masks(board)
-            own = visible[0] | visible[1] | visible[2]
-            other = visible[3] | visible[4] | visible[5]
-            if player == 2:
-                own, other = other, own
-            # The opponent of the last mover wins first if both have a line.
+            offset = (player - 1) * 3
+            other_offset = (2 - player) * 3
+
+            own_squares = visible[offset] | visible[offset + 1] | visible[offset + 2]
+            other_squares = visible[other_offset] | visible[other_offset + 1] | visible[other_offset + 2]
+
+            # The current player is the opponent of the last mover,
+            # so their winning lines take precedence.
             for line in self.lines:
-                if own & line == line:
+                if own_squares & line == line:
                     return True, player
             for line in self.lines:
-                if other & line == line:
+                if other_squares & line == line:
                     return True, 3 - player
+                
         # Winning lines take precedence over the ply limit.
         if ply >= MAX_PLIES:
             return True, 0
-        # With the project's fixed inventory and a single obstacle, a large
-        # piece is always available (in reserve or visible) and there is always
-        # a destination without a large piece. No legal-move check is needed.
+        
         if self.allow_moves:
             return False, 0
+        
         destinations = destination_masks(board, self.obstacle)
         visible = visible_masks(board)
         if self.has_legal_move(board, reserves, player, destinations, visible):
             return False, 0
+        
         # With placements only, the game is a draw if neither player can move.
         if not self.has_legal_move(board, reserves, 3 - player, destinations, visible):
             return True, 0
+        
         return False, 0
 
     def minimax(self, board, reserves, player, depth, alpha, beta, ply, moves=None, last_move=None):
@@ -668,10 +688,9 @@ class StudentAgent(Agent):
                 self.transposition_table[key] = (MAX_PLIES - ply, value, EXACT, winning_move)
                 return value, winning_move
 
-        # Reached the search depth limit. Only the exact tactical test above
-        # can return a winning score; ordinary evaluations remain heuristic.
+        # Reached the search depth limit
         if depth == 0:
-            value = self.evaluate(board, reserves, player)
+            value = self.evaluate(board, reserves)
             self.transposition_table[key] = (0, value, EXACT, None)
             return value, None
 
@@ -679,7 +698,7 @@ class StudentAgent(Agent):
         original_alpha = alpha
         original_beta = beta
 
-        # Generate valid moves
+        # Generate valid moves.
         # For the root position only, moves is passed in from step so that we can reuse the same available
         # move list across iterative deepening calls. For any other position, we re-call get_valid_moves()
         if moves is None:
@@ -688,9 +707,7 @@ class StudentAgent(Agent):
                 # Only filter if the opponent has an actual winning move now.
                 # At the final ply there is no opponent reply to defend against.
                 if self.find_winning_move(board, reserves, 3 - player) is not None:
-                    moves, losing_move, loss_distance = self.filter_defences(
-                        board, reserves, player, moves
-                    )
+                    moves, losing_move, loss_distance = self.filter_defences(board, reserves, player, moves)
                     if not moves:
                         value = WIN_SCORE - (ply + loss_distance)
                         if player == our_player:
@@ -704,18 +721,20 @@ class StudentAgent(Agent):
                 value = WIN_SCORE - ply
                 return (-value if player == our_player else value), None
             return self.minimax(board, reserves, 3 - player, depth - 1, alpha, beta, ply + 1)[0], None
+        
         # Order valid moves, prioritizing the best move found for this position on a previous search of it,
         # if a previous search for it exists
         is_root = ply == self.ply
-        if is_root and self.root_preferred_move is not None:
+        if is_root and self.prev_iteration_best_move is not None:
             # Search the previous iteration's best move before alternatives,
             # so any new partial best has been compared against it.
-            cached_move = self.root_preferred_move
+            cached_move = self.prev_iteration_best_move
+
         moves = self.order_moves(board, player, moves, ply, cached_move)
 
         best_move = None
 
-        # MAX: Our turn
+        # MAX
         if player == our_player:
             best_value = -float("inf")
 
@@ -723,10 +742,7 @@ class StudentAgent(Agent):
                 self.check_time()
                 do_move(board, reserves, player, move)
                 try:
-                    value, _ = self.minimax(
-                        board, reserves, 3 - player, depth - 1, alpha, beta,
-                        ply + 1, last_move=move
-                    )
+                    value, _ = self.minimax(board, reserves, 3 - player, depth - 1, alpha, beta, ply + 1, last_move=move)
                 finally:
                     # Restore the original state even if the recursive search times out.
                     undo_move(board, reserves, player, move)
@@ -748,7 +764,7 @@ class StudentAgent(Agent):
                     self.record_cutoff(player, move, depth, ply)
                     break
 
-        # MIN: Opponent's turn.
+        # MIN
         else:
             best_value = float("inf")
 
@@ -756,10 +772,7 @@ class StudentAgent(Agent):
                 self.check_time()
                 do_move(board, reserves, player, move)
                 try:
-                    value, _ = self.minimax(
-                        board, reserves, 3 - player, depth - 1, alpha, beta,
-                        ply + 1, last_move=move
-                    )
+                    value, _ = self.minimax(board, reserves, 3 - player, depth - 1, alpha, beta, ply + 1, last_move=move)
                 finally:
                     # Restore the original state even if the recursive search times out.
                     undo_move(board, reserves, player, move)
