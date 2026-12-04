@@ -7,20 +7,20 @@ from constants import *
 import time
 
 # Terminal outcomes should outweigh all heuristic evaluations.
-WIN_SCORE = 1000000
+WIN_SCORE = 10000
 
 # Scores for visible pieces on the board and pieces in reserve based on size
-BOARD_SIZE_SCORES = [-179, 128, 44]
-RESERVE_SIZE_SCORES = [-154, 146, 54]
+BOARD_SIZE_SCORES = [2, 5, 10]
+RESERVE_SIZE_SCORES = [1, 2, 4]
 
 # Scores for having 0, 1, 2, or 3 of our pieces in a line
-LINE_WEIGHTS = [0, -34, -48, 123, 0]
+LINE_WEIGHTS = [0, 3, 20, 500, 0]
 
 # Scores for pieces buried underneath another piece belonging to the same player.
 BURIED_SIZE_SCORES = [-350, -15, 10]
 
 # Weight added to a cell for each potential winning line it is part of
-CELL_WEIGHT = 80
+CELL_WEIGHT = 2
 
 # Penalties for having a piece that is pinned in place, where moving the piece would reveal either
 # an opponent winning line, or an opponent line of 3, respectively
@@ -33,7 +33,7 @@ THREAT_SCORE = 200
 # since multiple simultaneous threats are harder to defend against
 DOUBLE_THREAT_SCORE = 800
 
-TIME_MARGIN = 0.2
+TIME_MARGIN = 0.3
 TABLE_LIMIT = 200000
 
 # Transposition table flags
